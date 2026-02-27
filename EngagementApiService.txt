@@ -1,0 +1,869 @@
+using HalalaPlusApi.Common;
+using HalalaPlusApi.Entities.Engagement;
+using HalalaPlusApi.Interfaces.IRepositories;
+using HalalaPlusApi.Interfaces.IServices;
+using HalalaPlusApi.Models;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Localization;
+
+namespace HalalaPlusApi.Implamentation.Services
+{
+    public class EngagementApiService : IEngagementApiService
+    {
+        private const long DefaultPointsCodeId = 1; // الكود الافتراضي للنقاط
+        
+        private readonly ILoginStreakRewardRepository _streakRewardRepo;
+        private readonly IEngagementTaskRepository _taskRepo;
+        private readonly IUserDailyStreakRepository _userStreakRepo;
+        private readonly IUserTaskProgressRepository _taskProgressRepo;
+        private readonly IPointsWalletService _pointsWalletService;
+        private readonly IPointsTransactionService _pointsTransactionService;
+        private readonly ICustomerRewardRepository _customerRewardRepository;
+        private readonly IPointsTransactionRepository _pointsTransactionRepository;
+        private readonly ILogger<EngagementApiService> _logger;
+        private readonly IStringLocalizer<EngagementApiService> _localizer;
+
+        public EngagementApiService(
+            ILoginStreakRewardRepository streakRewardRepo,
+            IEngagementTaskRepository taskRepo,
+            IUserDailyStreakRepository userStreakRepo,
+            IUserTaskProgressRepository taskProgressRepo,
+            IPointsWalletService pointsWalletService,
+            IPointsTransactionService pointsTransactionService,
+            ICustomerRewardRepository customerRewardRepository,
+            IPointsTransactionRepository pointsTransactionRepository,
+            ILogger<EngagementApiService> logger,
+            IStringLocalizer<EngagementApiService> localizer)
+        {
+            _streakRewardRepo = streakRewardRepo;
+            _taskRepo = taskRepo;
+            _userStreakRepo = userStreakRepo;
+            _taskProgressRepo = taskProgressRepo;
+            _pointsWalletService = pointsWalletService;
+            _pointsTransactionService = pointsTransactionService;
+            _customerRewardRepository = customerRewardRepository;
+            _pointsTransactionRepository = pointsTransactionRepository;
+            _logger = logger;
+            _localizer = localizer;
+        }
+
+        /// <summary>
+        /// التحقق من أن الفترة صالحة (ليست في المستقبل)
+        /// </summary>
+        private static bool IsValidPeriod(DateTime periodStart)
+        {
+            return periodStart.Date <= DateTime.Today;
+        }
+
+        public async Task<DailyLoginResponse> RecordDailyLoginAsync(long userId, CancellationToken token = default)
+        {
+            _logger.LogInformation("Recording daily login for user {UserId}", userId);
+            
+            var today = DateTime.Today;
+            if (!IsValidPeriod(today))
+            {
+                _logger.LogWarning("Daily login rejected for user {UserId}: period date is in the future", userId);
+                return new DailyLoginResponse { Success = false, Message = "تاريخ الفترة غير صالح" };
+            }
+            var userStreak = await _userStreakRepo.GetByUserIdAsync(userId, token);
+            // فحص "سجل دخول اليوم" من خلال آخر تاريخ (UserDailyStreak) وأيضاً من خلال تقدم المهمة ذات نوع تسجيل الدخول اليومي
+            var alreadyLoggedTodayByStreak = userStreak != null && userStreak.LastLoginDate.Date == today;
+            var alreadyLoggedTodayByTask = false;
+            var loginTask1 = await _taskRepo.GetByTaskTypeAsync(EngagementTaskTypeResolver.GetPrimaryTaskType(EngagementTaskTypeEnum.DailyLogin), token);
+            if (loginTask1 != null)
+            {
+                var periodStart = loginTask1.ResetPeriod == "Weekly"? today.AddDays(-(int)today.DayOfWeek): today;
+                var allUserProgress = await _taskProgressRepo.GetByUserIdAsync(userId, token);
+                var currentPeriodProgress = allUserProgress.Where(p => p.TaskId == loginTask1.Id && p.PeriodStartDate.Date == periodStart.Date).FirstOrDefault();
+                alreadyLoggedTodayByTask = currentPeriodProgress != null;
+            }
+
+            if (alreadyLoggedTodayByStreak || alreadyLoggedTodayByTask)
+            {
+                _logger.LogDebug("User {UserId} already logged in today (by streak: {ByStreak}, by task progress: {ByTask}). Current streak: {StreakCount}",userId, alreadyLoggedTodayByStreak, alreadyLoggedTodayByTask, userStreak?.StreakCount ?? 0);
+                return new DailyLoginResponse
+                {
+                    Success = true,
+                    AlreadyLoggedToday = true,
+                    CurrentDay = userStreak?.StreakCount ?? 0,
+                    PointsEarned = 0,
+                    ShowRewardMessage = false,
+                    Message = _localizer["AlreadyLoggedToday"].Value
+                };
+            }
+            int newStreakCount;
+            int totalCycles;
+            if (userStreak == null)
+            {
+                // أول مرة للمستخدم
+                _logger.LogInformation("Creating new daily streak record for user {UserId}", userId);
+                newStreakCount = 1;
+                totalCycles = 0;
+                userStreak = new UserDailyStreak
+                {
+                    UserId = userId,
+                    TaskId = loginTask1?.Id,
+                    StreakCount = newStreakCount,
+                    TotalStreakCycles = totalCycles,
+                    LastLoginDate = today,
+                    TotalPointsEarned = 0,
+                    CreatedDate = DateTime.Now
+                };
+                await _userStreakRepo.Create(userStreak, token);
+            }
+            else
+            {
+                var daysSinceLastLogin = (today - userStreak.LastLoginDate.Date).Days;
+                _logger.LogDebug("User {UserId} last login was {DaysSinceLastLogin} days ago. Current streak: {StreakCount}", userId, daysSinceLastLogin, userStreak.StreakCount);
+                if (daysSinceLastLogin == 1)
+                {
+                    // دخول متتالي
+                    newStreakCount = userStreak.StreakCount + 1;
+                    totalCycles = userStreak.TotalStreakCycles;
+                    // عند إكمال 7 أيام
+                    if (newStreakCount > 7)
+                    {
+                        _logger.LogInformation("User {UserId} completed streak cycle. Resetting to day 1. Total cycles: {TotalCycles}", userId, totalCycles + 1);
+                        newStreakCount = 1;
+                        totalCycles++;
+                    }
+                    else
+                    {
+                        _logger.LogDebug("User {UserId} continuing streak. New day: {NewStreakCount}", userId, newStreakCount);
+                    }
+                }
+                else
+                {
+                    // كسر السلسلة - إعادة البدء وتطبيق إعداد النقاط المعلقة
+                    _logger.LogWarning("User {UserId} streak broken. Days since last login: {DaysSinceLastLogin}. Resetting streak to day 1", userId, daysSinceLastLogin);
+                    newStreakCount = 1;
+                    totalCycles = userStreak.TotalStreakCycles;
+                    var rewardSettings = (await _customerRewardRepository.GetPaginatedData(1, 1, token)).Data?.FirstOrDefault();
+                    var action = rewardSettings?.StreakBreakPendingPointsAction?.Trim();
+                    if (string.Equals(action, "Remove", StringComparison.OrdinalIgnoreCase))
+                    {
+                        await RemovePendingStreakPointsAsync(userId, token);
+                    }
+                    else if (string.Equals(action, "Activate", StringComparison.OrdinalIgnoreCase))
+                    {
+                        await ActivatePendingStreakPointsAsync(userId, token);
+                    }
+                }
+
+                userStreak.StreakCount = newStreakCount;
+                userStreak.TotalStreakCycles = totalCycles;
+                userStreak.LastLoginDate = today;
+                userStreak.ModifiedDate = DateTime.Now;
+                await _userStreakRepo.Update(userStreak, token);
+            }
+
+            // تسجيل إنجاز مهمة "تسجيل الدخول" في جدول التقدم (UserTaskProgress) ليظهر التقدم فقط دون إكمال المهمة
+            try
+            {
+                var loginTask = await _taskRepo.GetByTaskTypeAsync(EngagementTaskTypeResolver.GetPrimaryTaskType(EngagementTaskTypeEnum.DailyLogin), token);
+                if (loginTask != null)
+                {
+                    //var today = DateTime.Today;
+                    var userProgress = await _taskProgressRepo.GetUserTaskAsync(userId, loginTask.Id, token);
+                    // التحقق من الفترة (يومي/أسبوعي)
+                    DateTime periodStart = loginTask.ResetPeriod == "Weekly" ? today.AddDays(-(int)today.DayOfWeek) : today;
+                    if (userProgress == null || userProgress.PeriodStartDate.Date < periodStart)
+                    {
+                        // إنشاء سجل جديد
+                        userProgress = new UserTaskProgress
+                        {
+                            UserId = userId,
+                            TaskId = loginTask.Id,
+                            CurrentCount = 1, // زيادة العدد مباشرة
+                            IsCompleted = false, // لا نكمل المهمة تلقائياً
+                            PeriodStartDate = periodStart,
+                            CreatedDate = DateTime.Now
+                        };
+                        await _taskProgressRepo.Create(userProgress, token);
+                    }
+                    else if (!userProgress.IsCompleted)
+                    {
+                        // زيادة العدد فقط دون إكمال المهمة
+                        userProgress.CurrentCount += 1;
+                        userProgress.ModifiedDate = DateTime.Now;
+                        await _taskProgressRepo.Update(userProgress, token);
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Failed to record DAILYLOGIN task progress for user {UserId}", userId);
+            }
+
+            // جلب نقاط اليوم
+            var dayReward = await _streakRewardRepo.GetByDayNumberAsync(newStreakCount, token);
+            int pointsEarned = dayReward?.Points ?? 0;
+            _logger.LogDebug("Day {DayNumber} reward points: {PointsEarned} for user {UserId}", newStreakCount, pointsEarned, userId);
+
+            // إضافة النقاط المعلقة
+            if (pointsEarned > 0)
+            {
+                userStreak.TotalPointsEarned += pointsEarned;
+                await _userStreakRepo.Update(userStreak, token);
+                // إضافة النقاط للمحفظة كنقاط معلقة
+                _logger.LogInformation("Adding {PointsEarned} pending points to user {UserId} for day {DayNumber} streak", pointsEarned, userId, newStreakCount);
+                await AddPendingPointsAsync(userId, pointsEarned, $"مكافأة اليوم {newStreakCount} من سلسلة الدخول", token, "DailyLoginStreak");
+            }
+            else
+            {
+                _logger.LogWarning("No reward points found for day {DayNumber} for user {UserId}", newStreakCount, userId);
+            }
+
+            // جلب نقاط اليوم التالي
+            int nextDayPoints = 0;
+            if (newStreakCount < 7)
+            {
+                var nextDayReward = await _streakRewardRepo.GetByDayNumberAsync(newStreakCount + 1, token);
+                nextDayPoints = nextDayReward?.Points ?? 0;
+            }
+            _logger.LogInformation("Daily login recorded successfully for user {UserId}. Day: {Day}, Points earned: {PointsEarned}, Next day points: {NextDayPoints}", userId, newStreakCount, pointsEarned, nextDayPoints);
+            return new DailyLoginResponse
+            {
+                Success = true,
+                AlreadyLoggedToday = false,
+                CurrentDay = newStreakCount,
+                PointsEarned = pointsEarned,
+                PointsStatus = "Pending",
+                NextDayPoints = nextDayPoints,
+                ShowRewardMessage = pointsEarned > 0,
+                Message = pointsEarned > 0  ? _localizer["DailyStreakRewardMain", pointsEarned].Value: _localizer["DailyLoginSuccess"].Value,
+                RewardSubMessage = pointsEarned > 0? _localizer["DailyStreakRewardSub", newStreakCount].Value: null
+            };
+        }
+
+        public async Task<EngagementStatusResponse> GetUserStatusAsync(long userId, CancellationToken token = default)
+        {
+            _logger.LogInformation("Getting engagement status for user {UserId}", userId);
+            
+            var userStreak = await _userStreakRepo.GetByUserIdAsync(userId, token);
+            var allRewards = await _streakRewardRepo.GetActiveRewardsAsync(token);
+            var activeTasks = await _taskRepo.GetActiveTasksAsync(token);
+            var userTasks = await _taskProgressRepo.GetByUserIdAsync(userId, token);
+            
+            _logger.LogDebug("Retrieved data for user {UserId}: Streak={HasStreak}, Rewards={RewardsCount}, Tasks={TasksCount}, UserTasks={UserTasksCount}", 
+                userId, userStreak != null, allRewards?.Count() ?? 0, activeTasks?.Count() ?? 0, userTasks?.Count() ?? 0);
+
+            // بناء معلومات الـ Streak
+            var streakInfo = new LoginStreakInfo
+            {
+                CurrentDay = userStreak?.StreakCount ?? 0,
+                LastLoginDate = userStreak?.LastLoginDate,
+                TotalCycles = userStreak?.TotalStreakCycles ?? 0,
+                DaysRewards = allRewards.Select(r => new DayRewardInfo
+                {Day = r.DayNumber,Points = r.Points,Claimed = userStreak != null && r.DayNumber <= userStreak.StreakCount}).ToList()
+            };
+
+            // بناء معلومات المهام
+            var today = DateTime.Today;
+            var taskInfos = new List<TaskInfo>();
+            bool allCompleted = true;
+
+            foreach (var task in activeTasks)
+            {
+                var userProgress = userTasks.FirstOrDefault(p => p.TaskId == task.Id && p.PeriodStartDate.Date == today);
+                var isCompleted = userProgress?.IsCompleted ?? false;
+                
+                if (!isCompleted) allCompleted = false;
+
+                taskInfos.Add(new TaskInfo
+                {
+                    TaskId = task.Id,
+                    TaskType = task.TaskType,
+                    TaskName = task.TaskName,
+                    TaskNameEn = task.TaskNameEn,
+                    TargetCount = task.TargetCount,
+                    CurrentCount = userProgress?.CurrentCount ?? 0,
+                    IsCompleted = isCompleted,
+                    PointsReward = task.PointsReward,
+                    IconUrl = task.IconUrl
+                });
+            }
+
+            // حساب النقاط
+            var wallet = await _pointsWalletService.GetUserWalletAsync(userId, DefaultPointsCodeId, token);
+            decimal pendingPoints = wallet?.PendingPoints ?? 0;
+            decimal availablePoints = wallet?.AvailablePoints ?? 0;
+
+            _logger.LogDebug("User {UserId} status: PendingPoints={PendingPoints}, AvailablePoints={AvailablePoints}, AllTasksCompleted={AllCompleted}", userId, pendingPoints, availablePoints, allCompleted);
+
+            return new EngagementStatusResponse
+            {
+                LoginStreak = streakInfo,
+                DailyTasks = taskInfos,
+                PendingPoints = pendingPoints,
+                AvailablePoints = availablePoints,
+                AllTasksCompleted = allCompleted
+            };
+        }
+
+        public async Task<TaskActionResponse> RecordTaskActionAsync(long userId, string taskType, int count = 1, CancellationToken token = default)
+        {
+            _logger.LogInformation("Recording task action for user {UserId}. TaskType: {TaskType}, Count: {Count}", userId, taskType, count);
+            
+            var task = await _taskRepo.GetByTaskTypeAsync(taskType, token);
+            if (task == null)
+            {
+                _logger.LogWarning("Task type {TaskType} not found for user {UserId}", taskType, userId);
+                return new TaskActionResponse
+                {
+                    Success = false,
+                    Message = "نوع المهمة غير موجود"
+                };
+            }
+
+            var today = DateTime.Today;
+            // التحقق من الفترة (يومي/أسبوعي)
+            bool isWeekly = string.Equals(task.ResetPeriod, "Weekly", StringComparison.OrdinalIgnoreCase)|| task.ResetPeriod?.Trim() == "أسبوعي";
+            DateTime periodStart = isWeekly? today.AddDays(-(int)today.DayOfWeek): today;
+            if (!IsValidPeriod(periodStart))
+            {
+                _logger.LogWarning("Task action rejected for user {UserId}, task {TaskType}: period is in the future", userId, taskType);
+                return new TaskActionResponse { Success = false, Message = "الفترة غير صالحة للتسجيل" };
+            }
+            var userTasks = await _taskProgressRepo.GetByUserIdAsync(userId, token);
+            var userProgress = userTasks.FirstOrDefault(p => p.TaskId == task.Id && p.PeriodStartDate.Date == periodStart.Date);
+
+            if (userProgress == null)
+            {
+                // إنشاء سجل جديد
+                _logger.LogDebug("Creating new task progress record for user {UserId}, task {TaskId}, period start: {PeriodStart}", userId, task.Id, periodStart);
+                userProgress = new UserTaskProgress
+                {
+                    UserId = userId,
+                    TaskId = task.Id,
+                    CurrentCount = 0,
+                    IsCompleted = false,
+                    PeriodStartDate = periodStart,
+                    CreatedDate = DateTime.Now
+                };
+                await _taskProgressRepo.Create(userProgress, token);
+            }
+
+            // إذا مكتملة بالفعل
+            if (userProgress.IsCompleted)
+            {
+                _logger.LogDebug("Task {TaskId} already completed for user {UserId}", task.Id, userId);
+                return new TaskActionResponse
+                {
+                    Success = true,
+                    TaskId = task.Id,
+                    NewCount = userProgress.CurrentCount,
+                    TargetCount = task.TargetCount,
+                    IsCompleted = true,
+                    Message = "المهمة مكتملة بالفعل"
+                };
+            }
+
+            // زيادة العداد
+            userProgress.CurrentCount += count;
+            userProgress.ModifiedDate = DateTime.Now;
+
+            int? pointsEarned = null;
+            string message;
+
+            // التحقق من الإكمال
+            if (userProgress.CurrentCount >= task.TargetCount)
+            {
+                _logger.LogInformation("Task {TaskId} completed by user {UserId}. Points reward: {PointsReward}", 
+                    task.Id, userId, task.PointsReward);
+                userProgress.IsCompleted = true;
+                userProgress.CompletedDate = DateTime.Now;
+                pointsEarned = task.PointsReward;
+
+                // منح النقاط
+                //if (task.PointsReward > 0)
+                //{
+                //    _logger.LogInformation("Adding {PointsReward} pending points to user {UserId} for completing task {TaskId}", 
+                //        task.PointsReward, userId, task.Id);
+                //    await AddPendingPointsAsync(userId, task.PointsReward, $"إكمال مهمة: {task.TaskName}", token, "TaskReward");
+                //}
+
+                message = $"أحسنت! أكملت المهمة وحصلت على {task.PointsReward} نقطة";
+            }
+            else
+            {
+                int remaining = task.TargetCount - userProgress.CurrentCount;
+                _logger.LogDebug("Task {TaskId} progress updated for user {UserId}. Current: {CurrentCount}/{TargetCount}, Remaining: {Remaining}", 
+                    task.Id, userId, userProgress.CurrentCount, task.TargetCount, remaining);
+                message = $"باقي {remaining} لإكمال المهمة";
+            }
+
+            await _taskProgressRepo.Update(userProgress, token);
+
+            return new TaskActionResponse
+            {
+                Success = true,
+                TaskId = task.Id,
+                NewCount = userProgress.CurrentCount,
+                TargetCount = task.TargetCount,
+                IsCompleted = userProgress.IsCompleted,
+                PointsEarned = pointsEarned,
+                Message = message
+            };
+        }
+
+
+
+        public async Task<ActivatePointsResponse> ActivatePendingPointsAsync(long userId, CancellationToken token = default)
+        {
+            _logger.LogInformation("Attempting to activate pending points for user {UserId}", userId);
+            
+            var activeTasks = await _taskRepo.GetActiveTasksAsync(token);
+            var userTasks = await _taskProgressRepo.GetByUserIdAsync(userId, token);
+            var today = DateTime.Today;
+
+            var remainingTasks = new List<string>();
+
+            foreach (var task in activeTasks)
+            {
+                var userProgress = userTasks.FirstOrDefault(p => p.TaskId == task.Id && p.PeriodStartDate.Date == today);
+                if (userProgress == null || !userProgress.IsCompleted)
+                {
+                    remainingTasks.Add(task.TaskName);
+                }
+            }
+
+            if (remainingTasks.Any())
+            {
+                _logger.LogWarning("Cannot activate pending points for user {UserId}. Remaining tasks: {RemainingTasks}", 
+                    userId, string.Join(", ", remainingTasks));
+                return new ActivatePointsResponse
+                {
+                    Success = false,
+                    RemainingTasks = remainingTasks,
+                    Message = "يجب إكمال جميع المهام أولاً"
+                };
+            }
+
+            // تفعيل النقاط - تحويلها من معلقة إلى متاحة
+            var wallet = await _pointsWalletService.GetUserWalletAsync(userId, DefaultPointsCodeId, token);
+            decimal activatedPoints = wallet?.PendingPoints ?? 0;
+
+            if (activatedPoints > 0 && wallet != null)
+            {
+                _logger.LogInformation("Activating {ActivatedPoints} pending points for user {UserId}. Old total: {OldTotal}, New total: {NewTotal}", 
+                    activatedPoints, userId, wallet.TotalPoints, wallet.TotalPoints + activatedPoints);
+                
+                // تحويل النقاط من معلقة إلى متاحة
+                await _pointsWalletService.SetWalletPointsAsync(
+                    userId, 
+                    DefaultPointsCodeId, 
+                    wallet.TotalPoints + activatedPoints, 
+                    0, // إفراغ النقاط المعلقة
+                    token);
+
+                // تسجيل العملية
+                await _pointsTransactionService.AddTransactionAsync(
+                    userId,
+                    DefaultPointsCodeId,
+                    wallet.Id,
+                    activatedPoints,
+                    "ActivatePending",
+                    "Completed",
+                    "تفعيل نقاط معلقة",
+                    "Activated pending points",
+                    isCredit: true,
+                    token);
+                
+                _logger.LogInformation("Successfully activated {ActivatedPoints} points for user {UserId}", activatedPoints, userId);
+            }
+            else
+            {
+                _logger.LogDebug("No pending points to activate for user {UserId}", userId);
+            }
+
+            return new ActivatePointsResponse
+            {
+                Success = true,
+                ActivatedPoints = activatedPoints,
+                NewTotalPoints = (wallet?.TotalPoints ?? 0) + activatedPoints,
+                Message = activatedPoints > 0 
+                    ? $"تم تفعيل {activatedPoints} نقطة بنجاح!"
+                    : "لا توجد نقاط معلقة لتفعيلها"
+            };
+        }
+
+        private async Task RemovePendingStreakPointsAsync(long userId, CancellationToken token)
+        {
+            try
+            {
+                var pendingTransactions = (await _pointsTransactionRepository.GetPendingTransactionsByTypeAsync(userId, "DailyLoginStreak", token)).ToList();
+                var pendingSum = pendingTransactions.Sum(t => t.PointsAmount);
+                if (pendingSum <= 0) return;
+
+                var wallet = await _pointsWalletService.GetUserWalletAsync(userId, DefaultPointsCodeId, token);
+                if (wallet == null) return;
+
+                await _pointsWalletService.UpdatePointsAsync(userId, DefaultPointsCodeId, 0, -pendingSum, token);
+
+                foreach (var t in pendingTransactions)
+                {
+                    t.Status = "StreakBreakRemoved";
+                    await _pointsTransactionRepository.Update(t, token);
+                }
+
+                var removeTransaction = new PointsTransaction
+                {
+                    UserId = userId,
+                    PointsCodeId = DefaultPointsCodeId,
+                    PointsWalletId = wallet.Id,
+                    PointsAmount = pendingSum,
+                    TransactionType = "StreakBreakRemove",
+                    Status = "Completed",
+                    DescriptionAr = "إزالة نقاط معلقة عند كسر سلسلة الدخول",
+                    Description = "Remove pending points on streak break",
+                    BalanceBefore = wallet.AvailablePoints,
+                    BalanceAfter = wallet.AvailablePoints,
+                    TransactionDate = DateTime.Now,
+                    CreatedDate = DateTime.Now,
+                    IsCredit = false
+                };
+                await _pointsTransactionRepository.Create(removeTransaction, token);
+                _logger.LogInformation("Removed {PendingSum} pending streak points for user {UserId} on streak break", pendingSum, userId);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Error removing pending streak points for user {UserId}", userId);
+            }
+        }
+
+        private async Task ActivatePendingStreakPointsAsync(long userId, CancellationToken token)
+        {
+            try
+            {
+                // تفعيل نقاط سلسلة الدخول فقط؛ نقاط المهام (TaskReward) تبقى معلقة
+                var pendingTransactions = (await _pointsTransactionRepository.GetPendingTransactionsByTypeAsync(userId, "DailyLoginStreak", token)).ToList();
+                var streakSum = pendingTransactions.Sum(t => t.PointsAmount);
+                if (streakSum <= 0) return;
+
+                var wallet = await _pointsWalletService.GetUserWalletAsync(userId, DefaultPointsCodeId, token);
+                if (wallet == null) return;
+
+                await _pointsTransactionService.AddTransactionAsync(
+                    userId,
+                    DefaultPointsCodeId,
+                    wallet.Id,
+                    streakSum,
+                    "StreakBreakActivate",
+                    "Completed",
+                    "تفعيل نقاط معلقة عند كسر سلسلة الدخول",
+                    "Activate pending points on streak break",
+                    isCredit: true,
+                    token);
+
+                await _pointsWalletService.UpdatePointsAsync(userId, DefaultPointsCodeId, (decimal)streakSum, -(decimal)streakSum, token);
+
+                foreach (var t in pendingTransactions)
+                {
+                    t.Status = "StreakBreakActivated";
+                    await _pointsTransactionRepository.Update(t, token);
+                }
+
+                _logger.LogInformation("Activated {StreakSum} pending streak points for user {UserId} on streak break (task pending points unchanged)", streakSum, userId);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Error activating pending streak points for user {UserId}", userId);
+            }
+        }
+
+        private async Task AddPendingPointsAsync(long userId, int points, string description, CancellationToken token, string transactionType = "DailyLoginStreak")
+        {
+            try
+            {
+                _logger.LogDebug("Adding {Points} pending points to user {UserId}. Description: {Description}", points, userId, description);
+                
+                // التحقق من وجود المحفظة أو إنشاؤها
+                var hasWallet = await _pointsWalletService.HasWalletAsync(userId, DefaultPointsCodeId, token);
+                PointsWallet? wallet;
+                
+                if (!hasWallet)
+                {
+                    _logger.LogDebug("Creating new wallet for user {UserId}", userId);
+                    wallet = await _pointsWalletService.CreateWalletAsync(userId, DefaultPointsCodeId, null, token);
+                }
+                else
+                {
+                    wallet = await _pointsWalletService.GetUserWalletAsync(userId, DefaultPointsCodeId, token);
+                }
+
+                if (wallet != null)
+                {
+                    // إضافة النقاط كنقاط معلقة
+                    await _pointsWalletService.UpdatePointsAsync(userId, DefaultPointsCodeId, 0, points, token);
+
+                    // تسجيل العملية (DailyLoginStreak = سلسلة الدخول، TaskReward = إكمال مهام)
+                    await _pointsTransactionService.AddTransactionAsync(
+                        userId,
+                        DefaultPointsCodeId, 
+                        wallet.Id,
+                        points,
+                        transactionType,
+                        "Pending",
+                        description,
+                        description,
+                        isCredit: true,
+                        token);
+                    
+                    _logger.LogDebug("Successfully added {Points} pending points to user {UserId}", points, userId);
+                }
+                else
+                {
+                    _logger.LogError("Failed to get or create wallet for user {UserId}", userId);
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Error adding pending points for user {UserId}. Points: {Points}, Description: {Description}", 
+                    userId, points, description);
+                throw;
+            }
+        }
+
+        public async Task<WeeklyStreakSettingsResponse> GetWeeklyStreakSettingsAsync(long userId, CancellationToken token = default)
+        {
+            _logger.LogInformation("Getting weekly streak settings for user {UserId}", userId);
+            
+            var today = DateTime.Today;
+            
+            // جلب إعدادات الـ 7 أيام
+            var allRewards = await _streakRewardRepo.GetActiveRewardsAsync(token);
+            var daysSettings = allRewards.Select(r => new DayStreakSetting
+            {
+                DayNumber = r.DayNumber,
+                Points = r.Points,
+                IsActive = r.IsActive ?? true
+            }).OrderBy(d => d.DayNumber).ToList();
+
+            // جلب بيانات المستخدم
+            var userStreak = await _userStreakRepo.GetByUserIdAsync(userId, token);
+            
+            // حساب بداية الأسبوع بناءً على آخر تسجيل دخول
+            DateTime weekStartDate;
+            if (userStreak?.LastLoginDate != null)
+            {
+                // نحسب بداية السلسلة الحالية
+                weekStartDate = userStreak.LastLoginDate.Date.AddDays(-(userStreak.StreakCount - 1));
+            }
+            else
+            {
+                weekStartDate = today;
+            }
+
+            var userWeeklyInfo = new UserWeeklyStreakInfo
+            {
+                CurrentStreakDay = (userStreak?.StreakCount-1 ?? 0),
+                TotalCompletedCycles = userStreak?.TotalStreakCycles ?? 0,
+                TotalPointsEarned = userStreak?.TotalPointsEarned ?? 0,
+                LastLoginDate = userStreak?.LastLoginDate,
+                LoggedInToday = userStreak?.LastLoginDate.Date == today,
+                WeekStartDate = weekStartDate,
+                WeekDaysHistory = new List<WeekDayLoginInfo>()
+            };
+
+            // بناء سجل الأيام السبعة
+            for (int i = 1; i <= 7; i++)
+            {
+                var dayDate = weekStartDate.AddDays(i - 1);
+                var dayReward = daysSettings.FirstOrDefault(d => d.DayNumber == i);
+                
+                bool wasLoggedIn = false;
+                int pointsEarned = 0;
+
+                // التحقق من تسجيل الدخول في هذا اليوم
+                if (userStreak != null && i <= userStreak.StreakCount)
+                {
+                    wasLoggedIn = true;
+                    pointsEarned = dayReward?.Points ?? 0;
+                }
+
+                userWeeklyInfo.WeekDaysHistory.Add(new WeekDayLoginInfo
+                {
+                    DayNumber = i,
+                    Date = dayDate,
+                    WasLoggedIn = wasLoggedIn,
+                    PointsEarned = pointsEarned,
+                    IsToday = dayDate.Date == today
+                });
+            }
+
+            _logger.LogDebug("Retrieved weekly streak settings for user {UserId}. Current day: {CurrentDay}, Total cycles: {TotalCycles}", 
+                userId, userWeeklyInfo.CurrentStreakDay, userWeeklyInfo.TotalCompletedCycles);
+
+            return new WeeklyStreakSettingsResponse
+            {
+                DaysSettings = daysSettings,
+                UserWeeklyInfo = userWeeklyInfo
+            };
+        }
+
+        /// <summary>
+        /// يحسب إجمالي النقاط المكتسبة من المهام اليومية خلال اليوم (فقط المهام ذات الفترة اليومية المكتملة).
+        /// </summary>
+        private static int CalculateDailyTasksPointsEarned(
+            DateTime today,
+            IList<EngagementTask> activeTasks,
+            IList<UserTaskProgress> userTasks,
+            UserDailyStreak? userStreak,
+            IList<LoginStreakReward> streakRewards)
+        {
+            int total = 0;
+            foreach (var task in activeTasks)
+            {
+                bool isWeekly = string.Equals(task.ResetPeriod, "Weekly", StringComparison.OrdinalIgnoreCase)
+                    || task.ResetPeriod?.Trim() == "أسبوعي";
+                if (isWeekly) continue;
+
+                DateTime periodStart = today;
+                var userProgress = userTasks.FirstOrDefault(p => p.TaskId == task.Id && p.PeriodStartDate.Date == periodStart.Date);
+                var currentCount = userProgress?.CurrentCount ?? 0;
+                var isCompleted = userProgress?.IsCompleted ?? false;
+
+                if (EngagementTaskTypeResolver.Matches(task.TaskType, EngagementTaskTypeEnum.DailyLogin))
+                    isCompleted = isCompleted || currentCount >= 1 || (userStreak != null && userStreak.LastLoginDate.Date == today);
+
+                if (!isCompleted) continue;
+
+                int rewardPoints = task.PointsReward;
+                if (EngagementTaskTypeResolver.Matches(task.TaskType, EngagementTaskTypeEnum.DailyLogin))
+                {
+                    int currentStreakDay = (userStreak == null || userStreak.LastLoginDate.Date != today) ? 1 : userStreak.StreakCount;
+                    var dayReward = streakRewards.FirstOrDefault(r => r.DayNumber == currentStreakDay);
+                    rewardPoints = dayReward?.Points ?? 0;
+                }
+                total += rewardPoints;
+            }
+            return total;
+        }
+
+        public async Task<TasksSummaryResponse> GetTasksSummaryAsync(long userId, CancellationToken token = default)
+        {
+            _logger.LogInformation("Getting tasks summary for user {UserId}", userId);
+            
+            var today = DateTime.Today;
+            var activeTasks = (await _taskRepo.GetActiveTasksAsync(token)).ToList();
+            var userTasks = (await _taskProgressRepo.GetByUserIdAsync(userId, token)).ToList();
+            var userStreak = await _userStreakRepo.GetByUserIdAsync(userId, token);
+            var streakRewards = (await _streakRewardRepo.GetActiveRewardsAsync(token)).OrderBy(r => r.DayNumber).ToList();
+            
+            _logger.LogDebug("Retrieved tasks data for user {UserId}: ActiveTasks={ActiveTasksCount}, UserTasks={UserTasksCount}", userId, activeTasks.Count, userTasks.Count);
+
+            // اسم العملة الافتراضية للمكافآت (من محفظة النقاط أو النوع الافتراضي)
+            string defaultCurrencyName = "نقاط";
+            try
+            {
+                var wallet = await _pointsWalletService.GetUserWalletAsync(userId, DefaultPointsCodeId, token);
+                if (wallet?.PointsCode != null)defaultCurrencyName = wallet.PointsCode.CodeNameAr ?? wallet.PointsCode.CodeName ?? defaultCurrencyName;
+            }
+            catch { /* استمرار مع الافتراضي */ }
+
+            int completedCount = 0;
+            var taskItems = new List<TaskSummaryItem>();
+
+            foreach (var task in activeTasks)
+            {
+                // تحديد بداية الفترة حسب نوع الإعادة (يومي أو أسبوعي)
+                bool isWeekly = string.Equals(task.ResetPeriod, "Weekly", StringComparison.OrdinalIgnoreCase)
+                    || task.ResetPeriod?.Trim() == "أسبوعي";
+                DateTime periodStart = isWeekly? today.AddDays(-(int)today.DayOfWeek): today;
+
+                var userProgress = userTasks.FirstOrDefault(p =>p.TaskId == task.Id && p.PeriodStartDate.Date == periodStart.Date);
+                int currentCount = userProgress?.CurrentCount ?? 0;
+                bool isCompleted = (isWeekly&& currentCount >0&& task.TargetCount>1)?true:userProgress?.IsCompleted ?? false;
+
+                // مهمة تسجيل الدخول اليومي: نعتبرها مكتملة إذا سجّل دخولاً في الفترة الحالية (CurrentCount >= 1) أو آخر دخول اليوم من السلسلة
+                if (EngagementTaskTypeResolver.Matches(task.TaskType, EngagementTaskTypeEnum.DailyLogin))isCompleted = isCompleted || currentCount >= 1 || (userStreak != null && userStreak.LastLoginDate.Date == today);
+
+                if (isCompleted) completedCount++;
+
+                string rewardCurrencyName = defaultCurrencyName;
+                int rewardPoints = task.PointsReward;
+                int? streakDay = null;
+
+                // مهمة تسجيل الدخول اليومي: المكافأة من سلسلة 7 أيام (LoginStreakReward + UserDailyStreak)
+                if (EngagementTaskTypeResolver.Matches(task.TaskType, EngagementTaskTypeEnum.DailyLogin))
+                {
+                    int currentStreakDay;
+                    if (userStreak == null || userStreak.LastLoginDate.Date != today)currentStreakDay = 1; // اليوم القادم عند عدم الدخول اليوم أو عدم وجود سلسلة
+                    else
+                        currentStreakDay = userStreak.StreakCount;
+                    streakDay = currentStreakDay;
+                    var dayReward = streakRewards.FirstOrDefault(r => r.DayNumber == currentStreakDay);
+                    rewardPoints = dayReward?.Points ?? 0;
+                    rewardCurrencyName = defaultCurrencyName;
+                }
+                else
+                {
+                    rewardCurrencyName = task.PointCode?.CodeNameAr ?? task.PointCode?.CodeName ?? defaultCurrencyName;
+                }
+
+                taskItems.Add(new TaskSummaryItem
+                {
+                    TaskId = task.Id,
+                    TaskType = EngagementTaskTypeResolver.GetTaskTypeNameEn(task.TaskType) ?? task.TaskType ?? string.Empty,
+                    TaskName = task.TaskName,
+                    TaskNameEn = task.TaskNameEn,
+                    Slug = task.Slug,
+                    SlugEn = task.SlugEn,
+                    TargetCount = task.TargetCount,
+                    CurrentCount = currentCount,
+                    IsCompleted = isCompleted,
+                    ResetPeriod = isWeekly ? "أسبوعي" : "يومي",
+                    RewardCurrencyName = rewardCurrencyName,
+                    RewardPoints = rewardPoints,
+                    StreakDay = streakDay
+                });
+            }
+
+            int totalTasks = activeTasks.Count;
+            int remainingCount = totalTasks - completedCount;
+            //int dailyTasksPointsEarned = CalculateDailyTasksPointsEarned(today, activeTasks, userTasks, userStreak, streakRewards);
+            int dailyTasksPointsEarned = taskItems.Where(o => o.IsCompleted == true).Sum(m => m.RewardPoints);
+
+            // إجمالي النقاط المتاحة للمستخدم حسب كل عملة (فقط النقاط المتاحة مع اسم العملة ورقمها)
+            var availablePointsByCurrency = new List<CurrencyAvailablePoints>();
+            try
+            {
+                var userWallets = await _pointsWalletService.GetUserWalletsAsync(userId, token);
+                foreach (var w in userWallets.Where(w => w.AvailablePoints > 0))
+                {
+                    var name = w.PointsCode?.CodeNameAr ?? w.PointsCode?.CodeName ?? "عملة";
+                    availablePointsByCurrency.Add(new CurrencyAvailablePoints
+                    {
+                        PointsCodeId = w.PointsCodeId,
+                        CurrencyName = name,
+                        AvailablePoints = w.AvailablePoints
+                    });
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Could not load available points by currency for user {UserId}", userId);
+            }
+
+            _logger.LogDebug("Tasks summary for user {UserId}: Total={TotalTasks}, Completed={CompletedCount}, Remaining={RemainingCount}", userId, totalTasks, completedCount, remainingCount);
+
+            return new TasksSummaryResponse
+            {
+                TotalTasks = totalTasks,
+                CompletedCount = completedCount,
+                RemainingCount = remainingCount,
+                PeriodStartDate = today,
+                PeriodType = "يومي وأسبوعي",
+                Tasks = taskItems,
+                AvailablePointsByCurrency = availablePointsByCurrency,
+                DailyTasksPointsEarned = dailyTasksPointsEarned
+            };
+        }
+
+        public void RecordTaskActionWithoutAsync(long userId, string taskType, int count = 1, CancellationToken token = default)
+        {
+            Task savetask = Task.Run(() => RecordTaskActionAsync(userId,taskType,count,token));
+        }
+    }
+}
